@@ -1,0 +1,1183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
+<meta name="format-detection" content="telephone=no">
+<title>太空打飞机</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{width:100%;height:100%;overflow:hidden;background:#05070f;}
+  body{
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+    touch-action:none;overscroll-behavior:none;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  }
+  #game{display:block;position:absolute;top:0;left:0;}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function(){
+'use strict';
+
+/* ===================== 画布 ===================== */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width  = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  initStars();
+}
+
+/* ===================== 工具 ===================== */
+const rand  = (a,b) => a + Math.random()*(b-a);
+const clamp = (v,a,b) => v < a ? a : (v > b ? b : v);
+const TAU = Math.PI * 2;
+
+/* ===================== 配置 ===================== */
+const ENEMY_CFG = {
+  small:  { w:34, h:32, hp:2,  vy:150, drift:40, score:10, drop:0.14 },
+  medium: { w:52, h:48, hp:9,  vy:100, drift:26, score:30, drop:0.38 },
+  big:    { w:78, h:70, hp:26, vy:68,  drift:14, score:80, drop:1.00 }
+};
+
+const WEAPON_DUR = { homing:12, burn:12, laser:10, shotgun:12 };
+const WEAPON_NAME = { normal:'普通', homing:'追踪弹', burn:'燃烧弹', laser:'激光', shotgun:'霰弹' };
+const WEAPON_COLOR = { normal:'#7fe3ff', homing:'#ffcc44', burn:'#ff7a2f', laser:'#ff44dd', shotgun:'#44aaff' };
+
+// 掉落权重：副机 / 追踪弹 / 燃烧弹 / 激光 / 霰弹 / 全屏爆炸
+const POWER_CFG = [
+  { key:'wingman', name:'副机',    color:'#5cffb0', weight:24 },
+  { key:'homing',  name:'追踪弹',  color:'#ffcc44', weight:16 },
+  { key:'burn',    name:'燃烧弹',  color:'#ff7a2f', weight:16 },
+  { key:'laser',   name:'激光',    color:'#ff44dd', weight:16 },
+  { key:'shotgun', name:'霰弹',    color:'#44aaff', weight:16 },
+  { key:'bomb',    name:'全屏爆炸', color:'#ffffff', weight:12 }
+];
+
+/* ===================== 全局状态 ===================== */
+const G = {
+  state: 'ready',      // ready | playing | over
+  score: 0,
+  best: 0,
+  time: 0,
+  anim: 0,
+  spawnTimer: 1,
+  shake: 0,
+  flash: 0,
+  overDelay: 0
+};
+
+const player = {
+  x: 0, y: 0,
+  lives: 3,
+  invincible: 0,
+  fireTimer: 0,
+  weapon: 'normal',
+  weaponTimer: 0,
+  wingmen: []          // [{side:-1|1, fireTimer}]
+};
+
+const enemies    = [];
+const pbullets   = [];
+const ebullets   = [];
+const powerups   = [];
+const particles  = [];
+const fires      = [];
+const stars      = [];
+
+const pointer = { active:false, tx:0, ty:0 };
+
+/* ===================== 初始化 ===================== */
+function initStars(){
+  stars.length = 0;
+  const n = Math.max(40, Math.floor((W * H) / 4000));
+  for (let i = 0; i < n; i++){
+    stars.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      s: rand(0.8, 2.2),
+      v: rand(25, 130),
+      a: rand(0.2, 0.9)
+    });
+  }
+}
+
+try { G.best = parseInt(localStorage.getItem('plane_best') || '0', 10) || 0; } catch(e){ G.best = 0; }
+
+resize();
+player.x = W / 2;
+player.y = H - 140;
+
+window.addEventListener('resize', function(){
+  resize();
+  clampPlayer();
+});
+
+/* ===================== 输入 ===================== */
+function pointerDown(x, y){
+  if (G.state === 'ready'){
+    startGame();
+  } else if (G.state === 'over'){
+    if (G.overDelay > 0) return;
+    startGame();
+  }
+  pointer.active = true;
+  pointer.tx = x;
+  pointer.ty = y - 60;   // 手指上方 60px，避免遮挡飞机
+}
+function pointerMove(x, y){
+  if (!pointer.active) return;
+  pointer.tx = x;
+  pointer.ty = y - 60;
+}
+function pointerUp(){
+  pointer.active = false;
+}
+
+canvas.addEventListener('touchstart', function(e){
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  pointerDown(t.clientX, t.clientY);
+}, { passive:false });
+
+canvas.addEventListener('touchmove', function(e){
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  pointerMove(t.clientX, t.clientY);
+}, { passive:false });
+
+canvas.addEventListener('touchend', function(e){
+  e.preventDefault();
+  pointerUp();
+}, { passive:false });
+
+canvas.addEventListener('touchcancel', function(e){
+  e.preventDefault();
+  pointerUp();
+}, { passive:false });
+
+// 桌面端调试
+let mouseDown = false;
+canvas.addEventListener('mousedown', function(e){
+  mouseDown = true;
+  pointerDown(e.clientX, e.clientY);
+});
+canvas.addEventListener('mousemove', function(e){
+  if (mouseDown) pointerMove(e.clientX, e.clientY);
+});
+window.addEventListener('mouseup', function(){
+  mouseDown = false;
+  pointerUp();
+});
+
+/* ===================== 游戏流程 ===================== */
+function startGame(){
+  G.state = 'playing';
+  G.score = 0;
+  G.time = 0;
+  G.spawnTimer = 1.2;
+  G.shake = 0;
+  G.flash = 0;
+
+  enemies.length = 0;
+  pbullets.length = 0;
+  ebullets.length = 0;
+  powerups.length = 0;
+  particles.length = 0;
+  fires.length = 0;
+
+  player.x = W / 2;
+  player.y = H - 140;
+  player.lives = 3;
+  player.invincible = 1.5;
+  player.weapon = 'normal';
+  player.weaponTimer = 0;
+  player.fireTimer = 0;
+  player.wingmen = [];
+
+  pointer.active = false;
+  pointer.tx = player.x;
+  pointer.ty = player.y;
+}
+
+function gameOver(){
+  G.state = 'over';
+  G.overDelay = 1.2;
+  G.shake = 26;
+  boom(player.x, player.y, '#ff5566', 40, 420);
+
+  if (G.score > G.best){
+    G.best = G.score;
+    try { localStorage.setItem('plane_best', String(G.best)); } catch(e){}
+  }
+}
+
+/* ===================== 受伤逻辑（副机优先消耗） ===================== */
+function damagePlayer(){
+  if (G.state !== 'playing' || player.invincible > 0) return;
+
+  // ★ 有副机 → 先消耗副机
+  if (player.wingmen.length > 0){
+    const w = player.wingmen.pop();
+    const p = wingmanAnchor(w);
+    boom(p.x, p.y, '#5cffb0', 16, 200);
+    player.invincible = 0.85;
+    G.shake = Math.max(G.shake, 8);
+    return;
+  }
+
+  // 没有副机 → 掉命
+  player.lives--;
+  player.invincible = 2.0;
+  G.shake = 20;
+  G.flash = 0.45;
+  boom(player.x, player.y, '#ff5566', 26, 300);
+
+  if (player.lives <= 0){
+    gameOver();
+  } else {
+    // 掉命后武器重置为普通
+    player.weapon = 'normal';
+    player.weaponTimer = 0;
+  }
+}
+
+/* ===================== 副机 ===================== */
+function addWingman(){
+  const left  = player.wingmen.filter(w => w.side === -1).length;
+  const right = player.wingmen.filter(w => w.side ===  1).length;
+  if (left + right >= 6) return false;   // 最多 6 架
+
+  let side;
+  if (left < right) side = -1;
+  else if (right < left) side = 1;
+  else if (left < 3 && right < 3) side = Math.random() < 0.5 ? -1 : 1;
+  else side = left < 3 ? -1 : 1;
+
+  player.wingmen.push({ side: side, fireTimer: Math.random() * 0.2 });
+  return true;
+}
+
+// 单架副机相对玩家的坐标（按同侧序号排布）
+function wingmanAnchor(w){
+  let idx = 0;
+  for (const o of player.wingmen){
+    if (o === w) break;
+    if (o.side === w.side) idx++;
+  }
+  return {
+    x: clamp(player.x + w.side * (46 + idx * 34), 14, W - 14),
+    y: clamp(player.y + 14 + idx * 20, 16, H - 8),
+    idx: idx
+  };
+}
+
+// 一次算出所有副机位置
+function getWingmanPositions(){
+  const out = [];
+  for (const side of [-1, 1]){
+    let idx = 0;
+    for (const w of player.wingmen){
+      if (w.side !== side) continue;
+      out.push({
+        x: clamp(player.x + side * (46 + idx * 34), 14, W - 14),
+        y: clamp(player.y + 14 + idx * 20, 16, H - 8),
+        w: w, side: side, idx: idx
+      });
+      idx++;
+    }
+  }
+  return out;
+}
+
+function updateWingmen(dt){
+  const list = getWingmanPositions();
+  for (let i = 0; i < list.length; i++){
+    const p = list[i];
+    p.w.fireTimer -= dt;
+    if (p.w.fireTimer <= 0){
+      p.w.fireTimer = 0.26;
+      pbullets.push({
+        x: p.x, y: p.y - 10,
+        vx: 0, vy: -740,
+        dmg: 1, kind: 'normal', life: 2.5, r: 3
+      });
+    }
+  }
+}
+
+/* ===================== 玩家更新 & 开火 ===================== */
+function updatePlayer(dt){
+  if (pointer.active){
+    const k = Math.min(1, dt * 18);
+    player.x += (pointer.tx - player.x) * k;
+    player.y += (pointer.ty - player.y) * k;
+  }
+  clampPlayer();
+
+  if (player.invincible > 0) player.invincible -= dt;
+
+  if (player.weaponTimer > 0){
+    player.weaponTimer -= dt;
+    if (player.weaponTimer <= 0){
+      player.weapon = 'normal';
+    }
+  }
+
+  if (player.weapon !== 'laser'){
+    player.fireTimer -= dt;
+    if (player.fireTimer <= 0){
+      player.fireTimer = fireWeapon();
+    }
+  }
+}
+
+function clampPlayer(){
+  player.x = clamp(player.x, 22, W - 22);
+  player.y = clamp(player.y, 60, H - 34);
+}
+
+function fireWeapon(){
+  const px = player.x;
+  const py = player.y - 20;
+
+  switch (player.weapon){
+
+    case 'homing': {
+      // 追踪弹：2 发自动追踪导弹
+      const t = nearestEnemy(px, py);
+      for (const off of [-14, 14]){
+        let vx, vy;
+        if (t){
+          const a = Math.atan2(t.y - py, t.x - px);
+          vx = Math.cos(a) * 520;
+          vy = Math.sin(a) * 520;
+        } else {
+          vx = off * 6;
+          vy = -520;
+        }
+        pbullets.push({
+          x: px + off, y: py,
+          vx: vx, vy: vy,
+          dmg: 5, kind: 'homing', life: 3.5, r: 4
+        });
+      }
+      return 0.32;
+    }
+
+    case 'shotgun': {
+      // 霰弹：7 发扇形散射
+      for (let i = 0; i < 7; i++){
+        const a = -Math.PI / 2 + (i - 3) * 0.14 + rand(-0.03, 0.03);
+        const sp = 640;
+        pbullets.push({
+          x: px, y: py,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp,
+          dmg: 1, kind: 'shotgun', life: 1.2, r: 3
+        });
+      }
+      return 0.34;
+    }
+
+    case 'burn': {
+      // 燃烧弹：命中产生持续火焰区
+      pbullets.push({
+        x: px, y: py,
+        vx: 0, vy: -580,
+        dmg: 2, kind: 'burn', life: 3, r: 5
+      });
+      return 0.28;
+    }
+
+    default: {
+      // 普通：双发子弹
+      pbullets.push({ x: px - 9, y: py, vx: 0, vy: -800, dmg: 1, kind: 'normal', life: 3, r: 3 });
+      pbullets.push({ x: px + 9, y: py, vx: 0, vy: -800, dmg: 1, kind: 'normal', life: 3, r: 3 });
+      return 0.12;
+    }
+  }
+}
+
+// 激光：持续伤害
+function updateLaser(dt){
+  if (player.weapon !== 'laser') return;
+  const bx = player.x;
+  const halfW = 7;
+  for (let j = enemies.length - 1; j >= 0; j--){
+    const e = enemies[j];
+    if (e.y > player.y) continue;
+    if (Math.abs(e.x - bx) < e.w / 2 + halfW){
+      e.hp -= 30 * dt;
+      e.hit = 1;
+      if (e.hp <= 0) destroyEnemy(e, true);
+    }
+  }
+}
+
+/* ===================== 敌人 ===================== */
+function spawnEnemy(){
+  const t = G.time;
+  let kind;
+  const r = Math.random();
+  if (t < 15){
+    kind = r < 0.85 ? 'small' : 'medium';
+  } else if (t < 40){
+    kind = r < 0.60 ? 'small' : (r < 0.93 ? 'medium' : 'big');
+  } else {
+    kind = r < 0.45 ? 'small' : (r < 0.85 ? 'medium' : 'big');
+  }
+
+  const cfg = ENEMY_CFG[kind];
+  enemies.push({
+    kind: kind,
+    x: rand(46, Math.max(50, W - 46)),
+    y: -70,
+    w: cfg.w, h: cfg.h,
+    hp: cfg.hp, maxHp: cfg.hp,
+    vy: cfg.vy * rand(0.85, 1.15),
+    vx: rand(-1, 1) * cfg.drift,
+    fireTimer: rand(0.8, 2.2),
+    hit: 0,
+    t: 0,
+    score: cfg.score
+  });
+}
+
+function updateEnemies(dt){
+  for (let i = enemies.length - 1; i >= 0; i--){
+    const e = enemies[i];
+    e.t += dt;
+    e.y += e.vy * dt;
+    e.x += e.vx * dt;
+
+    if (e.x < 40){ e.x = 40; e.vx = Math.abs(e.vx); }
+    if (e.x > W - 40){ e.x = W - 40; e.vx = -Math.abs(e.vx); }
+
+    if (e.hit > 0) e.hit -= dt * 6;
+
+    // 中大型敌机开火
+    if (e.kind !== 'small' && e.y > -10 && e.y < H * 0.8){
+      e.fireTimer -= dt;
+      if (e.fireTimer <= 0){
+        e.fireTimer = e.kind === 'big' ? 1.5 : 2.4;
+        const ang = Math.atan2(player.y - e.y, player.x - e.x);
+        const sp  = e.kind === 'big' ? 250 : 210;
+        const shots = e.kind === 'big' ? [-0.25, 0, 0.25] : [0];
+        for (const off of shots){
+          ebullets.push({
+            x: e.x, y: e.y + e.h / 2,
+            vx: Math.cos(ang + off) * sp,
+            vy: Math.sin(ang + off) * sp,
+            r: 5
+          });
+        }
+      }
+    }
+
+    // 飞出屏幕
+    if (e.y > H + 90){
+      enemies.splice(i, 1);
+      continue;
+    }
+
+    // 撞机
+    if (Math.abs(e.x - player.x) < e.w / 2 + 12 &&
+        Math.abs(e.y - player.y) < e.h / 2 + 12){
+      damagePlayer();
+      e.hp -= 8;
+      e.hit = 1;
+      if (e.hp <= 0) destroyEnemy(e, false);
+    }
+  }
+}
+
+function destroyEnemy(e, allowDrop){
+  const idx = enemies.indexOf(e);
+  if (idx >= 0) enemies.splice(idx, 1);
+
+  G.score += e.score;
+  const big = e.kind === 'big';
+  boom(e.x, e.y, big ? '#ff8844' : '#ffbb66', big ? 28 : 12, big ? 320 : 200);
+  if (big) G.shake = Math.max(G.shake, 10);
+
+  if (allowDrop && Math.random() < ENEMY_CFG[e.kind].drop){
+    spawnPowerup(e.x, e.y);
+  }
+}
+
+function nearestEnemy(x, y){
+  let best = null, bd = Infinity;
+  for (let i = 0; i < enemies.length; i++){
+    const e = enemies[i];
+    const d = (e.x - x) * (e.x - x) + (e.y - y) * (e.y - y);
+    if (d < bd){ bd = d; best = e; }
+  }
+  return best;
+}
+
+function explode(x, y, r, dmg, color){
+  boom(x, y, color, 14, 240);
+  G.shake = Math.max(G.shake, 4);
+  for (let j = enemies.length - 1; j >= 0; j--){
+    const e = enemies[j];
+    if (Math.hypot(e.x - x, e.y - y) < r + e.w / 2){
+      e.hp -= dmg;
+      e.hit = 1;
+      if (e.hp <= 0) destroyEnemy(e, true);
+    }
+  }
+}
+
+/* ===================== 子弹 ===================== */
+function updateBullets(dt){
+  for (let i = pbullets.length - 1; i >= 0; i--){
+    const b = pbullets[i];
+
+    // 追踪弹转向
+    if (b.kind === 'homing'){
+      const t = nearestEnemy(b.x, b.y);
+      if (t){
+        const want = Math.atan2(t.y - b.y, t.x - b.x);
+        const cur  = Math.atan2(b.vy, b.vx);
+        let d = want - cur;
+        while (d >  Math.PI) d -= TAU;
+        while (d < -Math.PI) d += TAU;
+        const turn = 7 * dt;
+        const na = cur + clamp(d, -turn, turn);
+        const sp = Math.hypot(b.vx, b.vy) || 500;
+        b.vx = Math.cos(na) * sp;
+        b.vy = Math.sin(na) * sp;
+      }
+    }
+
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+
+    if (b.life <= 0 || b.y < -50 || b.y > H + 50 || b.x < -50 || b.x > W + 50){
+      pbullets.splice(i, 1);
+      continue;
+    }
+
+    for (let j = enemies.length - 1; j >= 0; j--){
+      const e = enemies[j];
+      if (Math.abs(b.x - e.x) < e.w / 2 + b.r &&
+          Math.abs(b.y - e.y) < e.h / 2 + b.r){
+
+        pbullets.splice(i, 1);
+
+        if (b.kind === 'burn'){
+          // 生成燃烧区域
+          fires.push({ x: b.x, y: b.y, r: 58, t: 2.5, maxT: 2.5 });
+          boom(b.x, b.y, '#ff7a2f', 10, 170);
+          e.hp -= b.dmg;
+          e.hit = 1;
+          if (e.hp <= 0) destroyEnemy(e, true);
+        } else if (b.kind === 'homing'){
+          explode(b.x, b.y, 64, 5, '#ffcc44');
+        } else {
+          e.hp -= b.dmg;
+          e.hit = 1;
+          if (e.hp <= 0) destroyEnemy(e, true);
+        }
+        break;
+      }
+    }
+  }
+}
+
+function updateEBullets(dt){
+  for (let i = ebullets.length - 1; i >= 0; i--){
+    const b = ebullets[i];
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+
+    if (b.y > H + 30 || b.y < -30 || b.x < -30 || b.x > W + 30){
+      ebullets.splice(i, 1);
+      continue;
+    }
+
+    if (player.invincible <= 0 &&
+        Math.hypot(b.x - player.x, b.y - player.y) < 18){
+      ebullets.splice(i, 1);
+      damagePlayer();
+    }
+  }
+}
+
+/* ===================== 燃烧区域 ===================== */
+function updateFires(dt){
+  for (let i = fires.length - 1; i >= 0; i--){
+    const f = fires[i];
+    f.t -= dt;
+    if (f.t <= 0){
+      fires.splice(i, 1);
+      continue;
+    }
+    for (let j = enemies.length - 1; j >= 0; j--){
+      const e = enemies[j];
+      if (Math.hypot(e.x - f.x, e.y - f.y) < f.r + e.w / 2){
+        e.hp -= 13 * dt;
+        e.hit = 1;
+        if (e.hp <= 0) destroyEnemy(e, true);
+      }
+    }
+  }
+}
+
+/* ===================== 道具 ===================== */
+function spawnPowerup(x, y){
+  const total = POWER_CFG.reduce(function(s, p){ return s + p.weight; }, 0);
+  let r = Math.random() * total;
+  let cfg = POWER_CFG[0];
+  for (let i = 0; i < POWER_CFG.length; i++){
+    r -= POWER_CFG[i].weight;
+    if (r <= 0){ cfg = POWER_CFG[i]; break; }
+  }
+  powerups.push({
+    x: x, y: y,
+    vy: 110,
+    type: cfg.key,
+    name: cfg.name,
+    color: cfg.color,
+    r: 17,
+    t: 0
+  });
+}
+
+function updatePowerups(dt){
+  for (let i = powerups.length - 1; i >= 0; i--){
+    const p = powerups[i];
+    p.t += dt;
+    p.y += p.vy * dt;
+    p.x += Math.sin(p.t * 3) * 22 * dt;
+
+    if (p.y > H + 50){
+      powerups.splice(i, 1);
+      continue;
+    }
+
+    if (Math.hypot(p.x - player.x, p.y - player.y) < 30){
+      powerups.splice(i, 1);
+      collectPowerup(p);
+    }
+  }
+}
+
+function collectPowerup(p){
+  if (p.type === 'wingman'){
+    if (!addWingman()){
+      G.score += 50;   // 副机已满，折算分数
+    }
+    boom(p.x, p.y, '#5cffb0', 12, 170);
+  } else if (p.type === 'bomb'){
+    fullScreenBomb();
+  } else {
+    player.weapon = p.type;
+    player.weaponTimer = WEAPON_DUR[p.type];
+    player.fireTimer = 0;
+    boom(p.x, p.y, p.color, 12, 170);
+  }
+}
+
+/* 全屏爆炸 */
+function fullScreenBomb(){
+  G.flash = 1.0;
+  G.shake = 30;
+
+  const list = enemies.slice();
+  for (let i = 0; i < list.length; i++){
+    const e = list[i];
+    G.score += e.score;
+    boom(e.x, e.y, '#ffdd66', 16, 280);
+  }
+  enemies.length = 0;
+  ebullets.length = 0;
+
+  for (let i = 0; i < 6; i++){
+    boom(rand(0, W), rand(0, H * 0.8), '#ffdd66', 14, 340);
+  }
+}
+
+/* ===================== 粒子 ===================== */
+function boom(x, y, color, count, speed){
+  for (let i = 0; i < count; i++){
+    const a = Math.random() * TAU;
+    const sp = Math.random() * speed + speed * 0.2;
+    particles.push({
+      x: x, y: y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      life: rand(0.3, 0.85),
+      maxLife: 0.85,
+      color: color,
+      size: rand(1.5, 4)
+    });
+  }
+}
+
+function updateParticles(dt){
+  for (let i = particles.length - 1; i >= 0; i--){
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.96;
+    p.vy *= 0.96;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function updateStars(dt){
+  for (let i = 0; i < stars.length; i++){
+    const s = stars[i];
+    s.y += s.v * dt;
+    if (s.y > H){
+      s.y = -4;
+      s.x = Math.random() * W;
+    }
+  }
+}
+
+/* ===================== 生成节奏 ===================== */
+function updateSpawner(dt){
+  G.spawnTimer -= dt;
+  if (G.spawnTimer <= 0){
+    spawnEnemy();
+    const base = Math.max(0.32, 1.05 - G.time * 0.008);
+    G.spawnTimer = base * rand(0.7, 1.4);
+  }
+}
+
+/* ===================== 主更新 ===================== */
+function update(dt){
+  G.anim += dt;
+  if (G.overDelay > 0) G.overDelay -= dt;
+  G.shake = Math.max(0, G.shake - dt * 45);
+  G.flash = Math.max(0, G.flash - dt * 2.5);
+
+  updateStars(dt);
+  updateParticles(dt);
+
+  if (G.state !== 'playing') return;
+
+  G.time += dt;
+
+  updatePlayer(dt);
+  updateWingmen(dt);
+  updateEnemies(dt);
+  updateBullets(dt);
+  updateEBullets(dt);
+  updateFires(dt);
+  updatePowerups(dt);
+  updateSpawner(dt);
+  updateLaser(dt);
+}
+
+/* ===================== 绘制 ===================== */
+function drawShip(x, y, sc, color){
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(sc, sc);
+
+  // 尾焰
+  const f = 6 + Math.sin(G.anim * 45) * 3;
+  ctx.beginPath();
+  ctx.moveTo(-5, 18);
+  ctx.lineTo(0, 18 + f);
+  ctx.lineTo(5, 18);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(120,220,255,0.8)';
+  ctx.fill();
+
+  // 机身
+  ctx.beginPath();
+  ctx.moveTo(0, -22);
+  ctx.lineTo(7, -6);
+  ctx.lineTo(20, 8);
+  ctx.lineTo(9, 9);
+  ctx.lineTo(6, 18);
+  ctx.lineTo(-6, 18);
+  ctx.lineTo(-9, 9);
+  ctx.lineTo(-20, 8);
+  ctx.lineTo(-7, -6);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // 座舱
+  ctx.beginPath();
+  ctx.ellipse(0, -5, 3.5, 7, 0, 0, TAU);
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawStars(){
+  for (let i = 0; i < stars.length; i++){
+    const s = stars[i];
+    ctx.globalAlpha = s.a;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(s.x, s.y, s.s, s.s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawFires(){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < fires.length; i++){
+    const f = fires[i];
+    const k = f.t / f.maxT;
+    const r = f.r * (0.6 + 0.4 * k);
+    const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, r);
+    g.addColorStop(0,   'rgba(255,190,70,' + (0.55 * k) + ')');
+    g.addColorStop(0.5, 'rgba(255,100,30,' + (0.30 * k) + ')');
+    g.addColorStop(1,   'rgba(255,60,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, r, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawEnemies(){
+  for (let i = 0; i < enemies.length; i++){
+    const e = enemies[i];
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    const sc = e.w / 40;
+    ctx.scale(sc, sc);
+
+    let col = '#ff5a6e';
+    if (e.kind === 'medium') col = '#ff9a3c';
+    if (e.kind === 'big')    col = '#c86bff';
+
+    ctx.beginPath();
+    ctx.moveTo(0, 20);
+    ctx.lineTo(8, 4);
+    ctx.lineTo(20, -6);
+    ctx.lineTo(9, -8);
+    ctx.lineTo(6, -18);
+    ctx.lineTo(-6, -18);
+    ctx.lineTo(-9, -8);
+    ctx.lineTo(-20, -6);
+    ctx.lineTo(-8, 4);
+    ctx.closePath();
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // 命中闪白
+    if (e.hit > 0){
+      ctx.globalAlpha = Math.min(1, e.hit) * 0.85;
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // 座舱
+    ctx.beginPath();
+    ctx.arc(0, 5, 4.5, 0, TAU);
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fill();
+
+    ctx.restore();
+
+    // 血条
+    if (e.kind !== 'small' && e.hp < e.maxHp){
+      const bw = e.w;
+      const by = e.y - e.h / 2 - 10;
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(e.x - bw / 2, by, bw, 4);
+      ctx.fillStyle = '#5cffb0';
+      ctx.fillRect(e.x - bw / 2, by, bw * clamp(e.hp / e.maxHp, 0, 1), 4);
+    }
+  }
+}
+
+function drawBullets(){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  for (let i = 0; i < pbullets.length; i++){
+    const b = pbullets[i];
+    if (b.kind === 'homing'){
+      ctx.strokeStyle = 'rgba(255,204,68,0.55)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(b.x - b.vx * 0.025, b.y - b.vy * 0.025);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffcc44';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 4, 0, TAU);
+      ctx.fill();
+    } else if (b.kind === 'burn'){
+      ctx.fillStyle = '#ff7a2f';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 6, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 3, 0, TAU);
+      ctx.fill();
+    } else if (b.kind === 'shotgun'){
+      ctx.fillStyle = '#66ccff';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 3, 0, TAU);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#aef2ff';
+      ctx.fillRect(b.x - 2, b.y - 8, 4, 12);
+    }
+  }
+
+  for (let i = 0; i < ebullets.length; i++){
+    const b = ebullets[i];
+    ctx.fillStyle = '#ff4466';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = '#ffccdd';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r * 0.45, 0, TAU);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawPlayer(){
+  if (G.state === 'over') return;
+
+  const blink = player.invincible > 0 && Math.floor(G.anim * 20) % 2 === 0;
+  ctx.save();
+  ctx.globalAlpha = blink ? 0.35 : 1;
+
+  // 副机
+  const list = getWingmanPositions();
+  for (let i = 0; i < list.length; i++){
+    drawShip(list[i].x, list[i].y, 0.55, '#5cffb0');
+  }
+
+  // 主机
+  drawShip(player.x, player.y, 1, '#4dd0ff');
+
+  ctx.restore();
+}
+
+function drawPowerups(){
+  for (let i = 0; i < powerups.length; i++){
+    const p = powerups[i];
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(Math.sin(p.t * 2) * 0.3);
+
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.moveTo(0, -17);
+    ctx.lineTo(15, 0);
+    ctx.lineTo(0, 17);
+    ctx.lineTo(-15, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#0a0e18';
+    ctx.font = 'bold 10px -apple-system,"PingFang SC",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(p.name.slice(0, 2), 0, 0);
+
+    ctx.restore();
+  }
+}
+
+function drawParticles(){
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < particles.length; i++){
+    const p = particles[i];
+    const a = Math.max(0, p.life / p.maxLife);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * a, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawLaser(){
+  if (G.state !== 'playing' || player.weapon !== 'laser') return;
+
+  const bw = 9 + Math.sin(G.anim * 40) * 2;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  const g = ctx.createLinearGradient(0, player.y - 20, 0, 0);
+  g.addColorStop(0, 'rgba(255,68,221,0.95)');
+  g.addColorStop(1, 'rgba(255,68,221,0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(player.x - bw / 2, 0, bw, player.y - 20);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillRect(player.x - bw / 6, 0, bw / 3, player.y - 20);
+
+  ctx.restore();
+}
+
+function drawHUD(){
+  if (G.state === 'ready') return;
+
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+
+  ctx.font = '600 18px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.fillText('分数 ' + G.score, 16, 18);
+
+  ctx.font = '600 13px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillText('最高 ' + G.best, 16, 42);
+
+  ctx.font = '600 15px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillStyle = '#ff6688';
+  ctx.fillText('♥ ' + Math.max(0, player.lives), 16, 66);
+
+  ctx.fillStyle = '#5cffb0';
+  ctx.fillText('副机 ' + player.wingmen.length + '/6', 16, 88);
+
+  if (player.weapon !== 'normal' && player.weaponTimer > 0){
+    ctx.fillStyle = WEAPON_COLOR[player.weapon];
+    ctx.fillText(WEAPON_NAME[player.weapon] + ' ' + player.weaponTimer.toFixed(1) + 's', 16, 110);
+  }
+
+  ctx.restore();
+}
+
+function drawOverlay(){
+  if (G.state === 'playing') return;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(3,6,14,0.62)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  if (G.state === 'ready'){
+    ctx.fillStyle = '#7fe3ff';
+    ctx.font = 'bold 38px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('太空打飞机', W / 2, H * 0.32);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.82)';
+    ctx.font = '15px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('拖动屏幕操控飞机', W / 2, H * 0.32 + 46);
+    ctx.fillText('击落敌机随机掉落道具', W / 2, H * 0.32 + 72);
+    ctx.fillText('副机最多 6 架，左右各 3 架', W / 2, H * 0.32 + 98);
+    ctx.fillText('中弹时优先消耗副机', W / 2, H * 0.32 + 124);
+
+    ctx.fillStyle = '#ffdd66';
+    ctx.font = 'bold 21px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('点击屏幕开始', W / 2, H * 0.66 + Math.sin(G.anim * 4) * 5);
+
+  } else if (G.state === 'over'){
+    ctx.fillStyle = '#ff6688';
+    ctx.font = 'bold 36px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('游戏结束', W / 2, H * 0.34);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.font = 'bold 24px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('本次得分：' + G.score, W / 2, H * 0.34 + 56);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.font = '16px -apple-system,"PingFang SC",sans-serif';
+    ctx.fillText('最高分：' + G.best, W / 2, H * 0.34 + 92);
+
+    if (G.overDelay <= 0){
+      ctx.fillStyle = '#ffdd66';
+      ctx.font = 'bold 20px -apple-system,"PingFang SC",sans-serif';
+      ctx.fillText('点击重新开始', W / 2, H * 0.66 + Math.sin(G.anim * 4) * 5);
+    }
+  }
+
+  ctx.restore();
+}
+
+function render(){
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  // 背景
+  ctx.fillStyle = '#05070f';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  if (G.shake > 0.5){
+    ctx.translate(rand(-1, 1) * G.shake * 0.5, rand(-1, 1) * G.shake * 0.5);
+  }
+
+  drawStars();
+  drawFires();
+  drawPowerups();
+  drawEnemies();
+  drawBullets();
+  drawLaser();
+  drawPlayer();
+  drawParticles();
+
+  ctx.restore();
+
+  // 全屏白闪
+  if (G.flash > 0){
+    ctx.fillStyle = 'rgba(255,255,255,' + Math.min(0.7, G.flash * 0.7) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  drawHUD();
+  drawOverlay();
+}
+
+/* ===================== 主循环 ===================== */
+let lastTime = 0;
+function loop(t){
+  if (!lastTime) lastTime = t;
+  let dt = (t - lastTime) / 1000;
+  lastTime = t;
+  if (dt > 0.05) dt = 0.05;   // 防止切后台回来大跳
+
+  update(dt);
+  render();
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
